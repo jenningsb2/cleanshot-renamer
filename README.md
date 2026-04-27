@@ -12,8 +12,9 @@ The original capture date is preserved; the rest is whatever Gemini decides best
 ## How it works
 
 - A `watchdog` observer watches the configured folder.
-- When a new file matching `^CleanShot.*\.(png|jpe?g|gif|webp|heic)$` lands, the script waits until the file size has been stable for 1.5s (avoids partial writes), reads the bytes, and asks `gemini-2.5-flash` for a 3–6 word description.
-- The output is sanitized to lowercase kebab-case and combined with the date from the original filename (or `mtime` as a fallback).
+- When a new file matching `^CleanShot.*\.(png|jpe?g|gif|webp|heic)$` lands, the script waits until the file size has been stable for 1.5s (avoids partial writes).
+- Before sending to Gemini, the image is downscaled in memory to 768px on its longest edge and JPEG-encoded — Gemini bills images by 768×768 tiles, so this drops a typical full-res `@2x` screenshot from ~9 tiles to 1 (roughly 9× cheaper). The file on disk is never modified by this step.
+- `gemini-2.5-flash` returns a 3–6 word description, which is sanitized to lowercase kebab-case and combined with the date from the original filename (or `mtime` as a fallback).
 - The file is renamed in place. On collision a `-2`, `-3`, ... suffix is appended.
 - Already-renamed files (matching `^\d{4}-\d{2}-\d{2}-[a-z0-9-]+\.\w+$`) are ignored, so the loop is self-protecting.
 - On startup, any pre-existing un-renamed CleanShot files in the folder are processed (catch-up after the daemon was off).
@@ -145,6 +146,19 @@ RETRY_STATUS_CODES = {429, 500, 502, 503, 504}
 
 Backoff is `2 ** attempt` seconds, so 4 attempts = up to 30 seconds of retry per file. Bump `MAX_ATTEMPTS` if Gemini is being especially throttled, or lower if you'd rather skip flaky files faster and let the next FS event / restart catch them.
 
+### Resize threshold
+
+```python
+MAX_DIM_PX = 768
+JPEG_QUALITY = 85
+```
+
+`MAX_DIM_PX` is the longest-edge ceiling we resize to before sending to Gemini. 768 is the sweet spot — it's exactly Gemini's tile size, so a downscaled image costs a single tile (~258 tokens) regardless of original dimensions. Going lower (e.g. 512) doesn't save more tokens but does lose detail the model could use; going higher (e.g. 1024) puts you back into 4-tile territory unnecessarily. Don't change this unless you know what you're doing.
+
+Images already smaller than `MAX_DIM_PX` on their longest edge are sent as-is in their original format (PNG transparency preserved, etc.) — no re-encode wasted.
+
+`JPEG_QUALITY` 85 is a good size/quality tradeoff for screenshots; bump to 95 if you ever notice the model misreading text.
+
 ### File-stability debounce
 
 If your screenshot tool writes files in chunks and 1.5s isn't enough, raise `STABLE_REQUIRED_DURATION`. If you're impatient and your tool writes atomically, drop it to 0.5.
@@ -165,11 +179,13 @@ mv com.bailey.cleanshot-renamer.plist "com.$(whoami).cleanshot-renamer.plist"
 
 ## Cost
 
-Gemini 2.5 Flash is roughly $0.0001 per screenshot at current pricing. Negligible for personal use; the bulk-backfill of a few thousand existing screenshots will run you under a dollar.
+Gemini 2.5 Flash bills images by 768×768 tile count. Because we downscale to a single tile before sending, a screenshot costs roughly **$0.00003** in input tokens plus ~$0.00001 for the tiny output — call it $0.00004 per file. A 5,000-image backfill runs about $0.20. Without the resize step, the same backfill would be 8–10× that.
+
+If your screenshots are routinely small (e.g. ≤768px on the long edge), no resize happens and you pay the same single-tile rate.
 
 ## Notes and caveats
 
 - The startup catch-up scan will process every un-renamed CleanShot file in the folder when the daemon launches. If you have thousands of legacy files, run `--once` deliberately first rather than letting launchd discover them on first load.
 - The Gemini API throttles aggressively under load. Transient 503/429 errors are retried with exponential backoff (4 attempts).
 - The processed-set is in-memory only — a daemon restart re-evaluates the folder. This is intentional: failed files get another chance after restart.
-- File extensions and MIME mappings are explicit in `EXT_TO_MIME`; HEIC support relies on Gemini accepting `image/heic` (it does, as of writing).
+- The in-memory resize uses Pillow + pillow-heif. The original file on disk is never touched until the final atomic rename.

@@ -14,14 +14,19 @@ import re
 import sys
 import time
 from datetime import datetime
+from io import BytesIO
 from pathlib import Path
 from threading import Lock
 
+import pillow_heif
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
+from PIL import Image
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
+
+pillow_heif.register_heif_opener()
 
 WATCH_DIR = Path.home() / "Documents" / "cleanshot_exports"
 LOG_PATH = Path.home() / "Library" / "Logs" / "cleanshot-renamer.log"
@@ -39,6 +44,12 @@ EXT_TO_MIME = {
     ".webp": "image/webp",
     ".heic": "image/heic",
 }
+
+# Gemini bills images by 768x768 tiles. An image whose longest edge is ≤768
+# costs a single tile (~258 tokens) regardless of original size. Resizing to
+# this ceiling is ~8-10x cheaper for typical 2x screenshots.
+MAX_DIM_PX = 768
+JPEG_QUALITY = 85
 
 PROMPT = (
     "Describe this screenshot in 3 to 6 words for use as a filename. "
@@ -114,11 +125,26 @@ RETRY_STATUS_CODES = {429, 500, 502, 503, 504}
 MAX_ATTEMPTS = 4
 
 
+def encode_for_gemini(path: Path) -> tuple[bytes, str]:
+    """Return (bytes, mime) optimized for token cost.
+
+    Already-small images (longest edge ≤ MAX_DIM_PX) are sent as-is. Larger
+    images are downscaled and JPEG-encoded in memory; the file on disk is
+    untouched.
+    """
+    original_mime = EXT_TO_MIME.get(path.suffix.lower())
+    with Image.open(path) as img:
+        if max(img.size) <= MAX_DIM_PX and original_mime:
+            return path.read_bytes(), original_mime
+        img = img.convert("RGB")
+        img.thumbnail((MAX_DIM_PX, MAX_DIM_PX), Image.LANCZOS)
+        buf = BytesIO()
+        img.save(buf, format="JPEG", quality=JPEG_QUALITY, optimize=True)
+        return buf.getvalue(), "image/jpeg"
+
+
 def describe_image(client: genai.Client, path: Path) -> str:
-    mime = EXT_TO_MIME.get(path.suffix.lower())
-    if not mime:
-        raise ValueError(f"unknown mime type for {path.suffix}")
-    image_bytes = path.read_bytes()
+    image_bytes, mime = encode_for_gemini(path)
     parts = [
         PROMPT,
         types.Part.from_bytes(data=image_bytes, mime_type=mime),
